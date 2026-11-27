@@ -50,7 +50,6 @@ const GH_AUTO_FILE = 'auto-copromanager.json';
 let syncTimer = null;
 let syncBusy = false;
 let syncDirty = false;
-let syncHold = false;
 let syncLastState = 'idle';
 let syncLastMsg = '';
 
@@ -186,72 +185,171 @@ function syncToast(state, msg){
   setTimeout(()=>{ el.classList.remove('show'); setTimeout(()=>el.remove(), 250); }, 3200);
 }
 
-/* Appelé par saveDB() à chaque modification : envoi différé de 2 s (regroupe les modifications rapprochées) */
+/* ---- Méta locale : date de la dernière VRAIE modification faite sur CET appareil ----
+   updatedAt = 0 et pristine = true  => appareil neuf (données de démonstration) : il ne doit JAMAIS écraser GitHub. */
+const LM_KEY = 'coproLocalMeta';
+function lmGet(){ try { return JSON.parse(localStorage.getItem(LM_KEY) || '{}'); } catch(e){ return {}; } }
+function lmSet(p){ localStorage.setItem(LM_KEY, JSON.stringify(Object.assign(lmGet(), p))); }
+function ghDeviceId(){
+  let d = localStorage.getItem('coproDeviceId');
+  if(!d){ d = 'd' + Math.random().toString(36).slice(2, 8); localStorage.setItem('coproDeviceId', d); }
+  return d;
+}
+/* Appelé par saveDB() : si les données ont vraiment changé, on note la date */
+function syncTouch(){
+  const h = ghHash(ghSnapshot());
+  if(lmGet().hash !== h) lmSet({hash: h, updatedAt: Date.now(), pristine: false});
+}
+
+/* Date de la version distante : _sync.updatedAt, sinon (ancien format) date du dernier commit du fichier */
+async function ghRemoteTime(parsed){
+  if(parsed && parsed._sync && Number(parsed._sync.updatedAt) > 0) return Number(parsed._sync.updatedAt);
+  try{
+    const c = ghCfg();
+    const url = 'https://api.github.com/repos/' + encodeURIComponent(c.owner) + '/' + encodeURIComponent(c.repo)
+      + '/commits?per_page=1&sha=' + encodeURIComponent(ghBranch()) + '&path=' + encodeURIComponent(ghRemotePath());
+    const list = await ghFetch(url);
+    const d = list && list[0] && list[0].commit && (list[0].commit.committer || list[0].commit.author);
+    return d && d.date ? (Date.parse(d.date) || 0) : 0;
+  }catch(e){ return 0; }
+}
+async function ghReadRemote(meta){
+  let text;
+  if(meta.content && meta.encoding === 'base64') text = ghDecode(meta.content);
+  else text = await ghApi(ghRemotePath() + '?ref=' + encodeURIComponent(ghBranch()), {raw: true}); // fichier > 1 Mo
+  return JSON.parse(text);
+}
+function ghApplyRemote(parsed, meta, remoteTime){
+  const data = Object.assign({}, parsed); delete data._sync;
+  const restored = normalizeBackupData(data);
+  db = restored;
+  normalizeStoredExpenses();
+  Object.keys(db).forEach(k => localStorage.setItem(k, JSON.stringify(db[k])));
+  const h = ghHash(ghSnapshot());
+  ghStateSet({hash: h, sha: meta.sha});
+  lmSet({hash: h, updatedAt: remoteTime || 1, pristine: false});
+  if(typeof setPage === 'function') setPage(currentPage);
+  if(typeof updateNotificationCount === 'function') updateNotificationCount();
+}
+
+/* Appelé par saveDB() à chaque modification : synchro différée de 2 s (regroupe les modifications rapprochées) */
 function syncSoon(){
   if(!ghReady()) return;
   if(!ghCfg().auto) return;
   clearTimeout(syncTimer);
-  syncTimer = setTimeout(() => { syncTimer = null; ghPushAuto(); }, 2000);
+  syncTimer = setTimeout(() => { syncTimer = null; ghSyncNow({}); }, 2000);
 }
 
-async function ghPushAuto(force){
+/* ===== SYNCHRO DANS LES DEUX SENS : la version la plus récente gagne =====
+   - rien n'a changé sur GitHub          -> on envoie nos modifications (avec le bon sha)
+   - GitHub a changé, nous pas            -> on RESTAURE la version GitHub
+   - les deux ont changé                  -> la plus récente (date de modification) gagne
+   - appareil neuf (données de démo)      -> restaure toujours GitHub, n'écrase jamais rien */
+async function ghSyncNow(o){
+  o = o || {};
   if(!ghReady()) return;
-  if(syncHold && !force) return;
-  if(syncBusy){ syncDirty = true; return; }   // un envoi est en cours : on en refera un juste après
+  if(o.background && document.querySelector('.modal.show')) return;   // pas de changement de données pendant qu'un formulaire est ouvert
+  const cfg = ghCfg();
+  const canPush = o.push !== undefined ? o.push : !!cfg.auto;
+  const canPull = o.pull !== undefined ? o.pull : !!(cfg.auto || cfg.pull);
+  if(!canPush && !canPull) return;
+  if(syncBusy){ syncDirty = true; return; }
   syncBusy = true;
   syncDirty = false;
   try{
-    const body = ghSnapshot();
-    const hash = ghHash(body);
+    syncPaint('run', 'Synchronisation…');
     const known = ghState();
-    let sha = known.sha || null;
-    const doneMsg = () => 'Synchronisé à ' + new Date().toLocaleTimeString('fr-FR');
+    const hasBase = !!(known.hash && known.sha);
+    const lm = lmGet();
+    const localHash = ghHash(ghSnapshot());
+    const localChanged = hasBase ? known.hash !== localHash : !lm.pristine;
+    const stamp = () => 'Synchronisé à ' + new Date().toLocaleTimeString('fr-FR');
 
-    if(known.hash === hash){
-      if(!force){ syncPaint('ok', doneMsg()); return; }
-      // clic manuel : on vérifie que le fichier distant est bien celui qu'on connaît
-      const r = await ghGetRemote();
-      if(r && r.sha === known.sha){ syncPaint('ok', 'Déjà synchronisé', true); return; }
-      sha = r ? r.sha : null;
+    const doPush = async (sha) => {
+      let t = lmGet().updatedAt;
+      if(!t){ t = Date.now(); lmSet({updatedAt: t}); }
+      const h = ghHash(ghSnapshot());
+      const content = ghEncode(JSON.stringify(Object.assign({}, db, {_sync: {updatedAt: t, device: ghDeviceId()}}), null, 2));
+      let saved = null;
+      for(let attempt = 1; ; attempt++){
+        try{
+          if(!sha){ const r = await ghGetRemote(); if(r && r.sha) sha = r.sha; }
+          saved = await ghApi(ghRemotePath(), {
+            method: 'PUT',
+            headers: {'Content-Type':'application/json'},
+            body: JSON.stringify(Object.assign({
+              message: 'Auto-save CoproManager ' + new Date().toISOString(),
+              content: content,
+              branch: ghBranch()
+            }, sha ? {sha: sha} : {}))
+          });
+          break;
+        }catch(e){
+          if((e.status === 409 || e.status === 422) && attempt < 4){   // sha absent ou périmé : on relit puis on renvoie
+            sha = null;
+            await new Promise(r => setTimeout(r, 400 * attempt));
+            continue;
+          }
+          throw e;
+        }
+      }
+      ghStateSet({hash: h, sha: (saved && saved.content && saved.content.sha) || null});
+      lmSet({hash: h, updatedAt: t, pristine: false});
+    };
+
+    const remote = await ghGetRemote();
+
+    if(!remote){                                   // rien sur GitHub encore
+      if(localChanged && canPush){ await doPush(null); syncPaint('ok', stamp(), !!o.toast); }
+      else syncPaint('ok', 'Rien à synchroniser', !!o.toast);
+      return;
     }
 
-    syncPaint('run', 'Sauvegarde automatique…');
-    const content = ghEncode(body);
-    let saved = null;
-    for(let attempt = 1; ; attempt++){
-      try{
-        if(!sha){ const r = await ghGetRemote(); if(r && r.sha) sha = r.sha; }
-        saved = await ghApi(ghRemotePath(), {
-          method: 'PUT',
-          headers: {'Content-Type':'application/json'},
-          body: JSON.stringify(Object.assign({
-            message: 'Auto-save CoproManager ' + new Date().toISOString(),
-            content: content,
-            branch: ghBranch()
-          }, sha ? {sha: sha} : {}))
-        });
-        break;
-      }catch(e){
-        // sha absent/périmé : on relit le sha actuel puis on renvoie (3 essais max)
-        if((e.status === 409 || e.status === 422) && attempt < 4){
-          sha = null;
-          await new Promise(r => setTimeout(r, 400 * attempt));
-          continue;
-        }
-        throw e;
+    if(hasBase && remote.sha === known.sha){       // GitHub n'a pas bougé depuis notre dernière synchro
+      if(!localChanged){ syncPaint('ok', 'Déjà à jour', !!o.toast); return; }
+      if(!canPush){ syncPaint('ok', 'Modifications locales non envoyées (sauvegarde auto désactivée)', !!o.toast); return; }
+      await doPush(remote.sha);
+      syncPaint('ok', stamp(), !!o.toast);
+      return;
+    }
+
+    // GitHub contient une autre version (envoyée par un autre appareil) ou aucune base commune : on choisit la plus récente
+    const parsed = await ghReadRemote(remote);
+    const remoteTime = await ghRemoteTime(parsed);
+    let action;
+    if(!localChanged) action = 'pull';
+    else if(!canPull) action = 'push';
+    else{
+      const lt = lm.updatedAt || 0;
+      if(lt > 0 && remoteTime > 0) action = lt > remoteTime ? 'push' : 'pull';
+      else if(o.background){
+        syncPaint('err', 'Données différentes sur GitHub : touchez le bouton de synchronisation pour choisir la version.');
+        return;
+      }else{
+        action = confirm('Les données de cet appareil et celles de GitHub sont différentes (date exacte inconnue).\n\nOK = garder les données de CET appareil (écrase GitHub)\nAnnuler = restaurer la version GitHub sur cet appareil') ? 'push' : 'pull';
       }
     }
-    ghStateSet({hash: hash, sha: (saved && saved.content && saved.content.sha) || null});
-    syncPaint('ok', doneMsg(), !!force);
+
+    if(action === 'pull'){
+      if(!canPull){ syncPaint('ok', 'GitHub contient une version plus récente (restauration désactivée)', !!o.toast); return; }
+      ghApplyRemote(parsed, remote, remoteTime);
+      syncPaint('ok', 'Version plus récente restaurée depuis GitHub', true);
+    }else{
+      if(!canPush){ syncPaint('ok', 'Modifications locales non envoyées (sauvegarde auto désactivée)', !!o.toast); return; }
+      await doPush(remote.sha);
+      syncPaint('ok', stamp(), !!o.toast);
+    }
   }catch(e){
-    console.warn('Auto-save GitHub échoué :', e.message);
+    console.warn('Synchro GitHub échouée :', e.message);
     syncPaint('err', e.message);
   }finally{
     syncBusy = false;
     if(syncDirty){ syncDirty = false; syncSoon(); }
   }
 }
+const ghPushAuto = (force) => ghSyncNow({toast: !!force});   // compatibilité
 
+/* Bouton « Restaurer depuis GitHub » (manuel, avec confirmation) */
 async function ghPull(silent){
   if(!ghReady()){ if(!silent) showAlert('Configurez d’abord GitHub (token, dépôt, propriétaire).', 'error'); return false; }
   syncPaint('run', 'Récupération…');
@@ -262,19 +360,11 @@ async function ghPull(silent){
       if(!silent) showAlert('Aucune sauvegarde automatique trouvée sur GitHub.', 'error');
       return false;
     }
-    let text;
-    if(meta.content && meta.encoding === 'base64') text = ghDecode(meta.content);
-    else text = await ghApi(ghRemotePath() + '?ref=' + encodeURIComponent(ghBranch()), {raw: true}); // fichier > 1 Mo
-    const restored = normalizeBackupData(JSON.parse(text));
-    if(!silent){
-      if(!confirm('Remplacer les données locales par la sauvegarde GitHub ?')){ syncPaint('ok', 'Annulé'); return false; }
-    }
-    db = restored;
-    normalizeStoredExpenses();
-    Object.keys(db).forEach(k => localStorage.setItem(k, JSON.stringify(db[k])));
-    ghStateSet({hash: ghHash(ghSnapshot()), sha: meta.sha});
-    if(typeof setPage === 'function') setPage(currentPage);
-    if(typeof updateNotificationCount === 'function') updateNotificationCount();
+    const parsed = await ghReadRemote(meta);
+    const data = Object.assign({}, parsed); delete data._sync;
+    normalizeBackupData(data);   // validation avant de demander confirmation
+    if(!silent && !confirm('Remplacer les données locales par la sauvegarde GitHub ?')){ syncPaint('ok', 'Annulé'); return false; }
+    ghApplyRemote(parsed, meta, await ghRemoteTime(parsed));
     syncPaint('ok', 'Données restaurées depuis GitHub.', true);
     if(!silent) showAlert('Données restaurées depuis GitHub.');
     return true;
@@ -285,31 +375,50 @@ async function ghPull(silent){
   }
 }
 
-/* Bouton rond flottant (#syn) : envoie tout de suite si l'auto-sync est actif, sinon ouvre la gestion GitHub */
+/* Bouton rond flottant (#syn) : synchronise tout de suite ; sinon ouvre la gestion GitHub */
 function syncDialog(){
   if(!ghReady()){ openGithub(); return; }
-  if(ghCfg().auto){ clearTimeout(syncTimer); syncTimer = null; ghPushAuto(true); }
+  const c = ghCfg();
+  if(c.auto || c.pull){ clearTimeout(syncTimer); syncTimer = null; ghSyncNow({toast: true}); }
   else openGithub();
 }
 window.syncDialog = syncDialog;   // l'app est dans une IIFE : sans ça, onclick="syncDialog()" du HTML ne trouve pas la fonction
 
-/* Envoi en attente dès que le réseau revient ou que l'onglet passe en arrière-plan */
-window.addEventListener('online', () => { syncSoon(); });
+/* Re-synchroniser quand l'app revient au premier plan, quand le réseau revient, et toutes les ~90 s si elle reste ouverte */
+let lastResumeSync = 0;
+function ghResume(minGap){
+  if(!ghReady()) return;
+  const c = ghCfg();
+  if(!(c.auto || c.pull)) return;
+  if(Date.now() - lastResumeSync < (minGap || 15000)) return;
+  lastResumeSync = Date.now();
+  ghSyncNow({background: true});
+}
+window.addEventListener('online', () => ghResume(1000));
+window.addEventListener('focus', () => ghResume());
 document.addEventListener('visibilitychange', () => {
-  if(document.visibilityState === 'hidden' && syncTimer){ clearTimeout(syncTimer); syncTimer = null; ghPushAuto(); }
+  if(document.visibilityState === 'hidden'){
+    if(syncTimer){ clearTimeout(syncTimer); syncTimer = null; ghSyncNow({background: true}); }   // envoyer avant de quitter
+  }else ghResume();
 });
+setInterval(() => { if(document.visibilityState === 'visible') ghResume(80000); }, 90000);
 
 /* ================= FIN AUTO-SYNC ================= */
 
 const loadDB = () => {
+  const fresh = Object.keys(seed).every(k => localStorage.getItem(k) === null);   // appareil neuf : données de démonstration
   Object.keys(seed).forEach(k => { try { const v=localStorage.getItem(k); db[k]=v===null?structuredClone(seed[k]):JSON.parse(v); } catch { db[k]=structuredClone(seed[k]); } });
   normalizeStoredExpenses();
   if(!Array.isArray(db.fibreWifi))db.fibreWifi=[];
   if(!Array.isArray(db.fibreParticipants))db.fibreParticipants=[];
-  saveDB();
+  saveDB(true);
+  if(!localStorage.getItem(LM_KEY)) lmSet({hash: ghHash(ghSnapshot()), updatedAt: 0, pristine: fresh});
+  else lmSet({hash: ghHash(ghSnapshot())});
 };
-function saveDB(){
+function saveDB(silent){
   Object.keys(db).forEach(k=>localStorage.setItem(k,JSON.stringify(db[k])));
+  if(silent===true)return;   // sauvegarde interne (chargement) : ce n'est pas une modification de l'utilisateur
+  try{ syncTouch(); }catch(e){}
   try{ syncSoon(); }catch(e){}
 }
 function normalizeCategoryText(value){return String(value??'').normalize('NFD').replace(/[\u0300-\u036f]/g,'').trim().toLowerCase().replace(/\s+/g,' ');}
@@ -416,7 +525,10 @@ function getNotifications(){
   ];
 }
 function timeAgo(date){if(!date)return 'Date inconnue';const d=new Date(date+'T00:00:00');const days=Math.max(0,Math.floor((today-d)/86400000));if(days===0)return "Aujourd’hui";if(days===1)return 'Il y a 1 jour';return `Il y a ${days} jours`;}
-function setPage(page){currentPage=page;document.querySelectorAll('#mainNav .nav-link').forEach(a=>a.classList.toggle('active',a.dataset.page===page));const names={dashboard:'Tableau de bord',owners:'Copropriétaires',contributions:'Cotisations',expenses:'Dépenses',fibre:'Fibre Wi-Fi',reports:'Rapports',settings:'Paramètres'};$('pageTitle').textContent=names[page];renderPage();$('sidebar').classList.remove('open');}
+function setPage(page){currentPage=page;document.querySelectorAll('#mainNav .nav-link').forEach(a=>a.classList.toggle('active',a.dataset.page===page));const names={dashboard:'Tableau de bord',owners:'Copropriétaires',contributions:'Cotisations',expenses:'Dépenses',fibre:'Fibre Wi-Fi',reports:'Rapports',settings:'Paramètres'};$('pageTitle').textContent=names[page];renderPage();$('sidebar').classList.remove('open');syncBottomNav(page);}
+function syncBottomNav(page){document.querySelectorAll('#bottomNav a[data-page], #moreSheet a[data-page]').forEach(a=>a.classList.toggle('active',a.dataset.page===page));const more=$('moreBtn');if(more)more.classList.toggle('active',['fibre','reports','settings'].includes(page));closeMore();}
+function closeMore(){$('moreSheet')?.classList.remove('show');$('moreBackdrop')?.classList.remove('show');}
+function toggleMore(){const o=!$('moreSheet').classList.contains('show');$('moreSheet').classList.toggle('show',o);$('moreBackdrop').classList.toggle('show',o);}
 function pageHeader(title,desc,actions=''){return `<div class="page-heading"><div><h2>${title}</h2><p>${desc}</p></div><div class="toolbar">${actions}</div></div>`;}
 function renderPage(){charts.forEach(c=>c.destroy());charts=[];const f={dashboard:renderDashboard,owners:renderOwners,contributions:renderContributions,expenses:renderExpenses,fibre:renderFibre,reports:renderReports,settings:renderSettings};$('pageContent').innerHTML=f[currentPage]();bindPageEvents();}
 function statCard(label,value,foot,icon,cls){return `<div class="col-6 col-xl-3"><div class="stat-card"><span class="stat-icon ${cls}"><i class="${icon}"></i></span><div class="stat-label">${label}</div><div class="stat-value">${value}</div><div class="stat-foot">${foot}</div></div></div>`;}
@@ -1120,7 +1232,7 @@ $('ghConfigSave').onclick=async()=>{
   await ghCheck();
   syncPaint('ok',s.auto?'Connexion OK — auto-sync activé':'Connexion OK — auto-sync désactivé');
   showAlert('Configuration enregistrée et connexion GitHub vérifiée.');
-  if(s.auto)syncSoon();
+  if(s.auto||s.pull)await ghSyncNow({toast:true});
  }catch(e){
   syncPaint('err',e.message);
   showAlert('Configuration enregistrée, mais : '+e.message,'error');
@@ -1200,27 +1312,19 @@ loadDB();
 setPage('dashboard');
 updateNotificationCount();
 
-/* Démarrage de la synchro */
+/* Démarrage de la synchro : on compare tout de suite avec GitHub (la version la plus récente gagne) */
 (function initSync(){
   const c = ghCfg();
   if(!(c.owner && c.repo && c.token)){ syncPaint('idle','Non configuré'); return; }
   syncPaint('idle','Configuré');
-  if(c.pull){
-    const st = ghState();
-    if(st.hash && st.hash !== ghHash(ghSnapshot())){
-      // modifications locales non encore envoyées : on les envoie d'abord au lieu de les écraser par un pull
-      if(c.auto) syncSoon();
-    }else{
-      syncHold = true;   // pas d'envoi tant que le pull de démarrage n'est pas terminé
-      setTimeout(async()=>{
-        try{ await ghPull(true); }
-        finally{ syncHold = false; if(ghCfg().auto) syncSoon(); }
-      }, 800);
-    }
-  }else if(c.auto){
-    syncPaint('ok','Prêt');
-  }
+  if(c.auto || c.pull){ lastResumeSync = Date.now(); setTimeout(()=>{ ghSyncNow({}); }, 700); }
 })();
+
+/* Barre de navigation du téléphone */
+document.querySelectorAll('#bottomNav a[data-page], #moreSheet a[data-page]').forEach(a=>a.addEventListener('click', e=>{e.preventDefault();setPage(a.dataset.page);window.scrollTo(0,0);}));
+$('moreBtn')?.addEventListener('click', e=>{e.preventDefault();toggleMore();});
+$('moreBackdrop')?.addEventListener('click', closeMore);
+syncBottomNav(currentPage);
 
 /* Sidebar mobile + clics nav */
 $('menuToggle')?.addEventListener('click', ()=>$('sidebar').classList.toggle('open'));

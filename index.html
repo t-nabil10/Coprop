@@ -2,7 +2,7 @@
 <html lang="fr">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <title>CoproManager — Gestion de copropriété</title>
   <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/css/bootstrap.min.css" rel="stylesheet">
   <link href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.2/css/all.min.css" rel="stylesheet">
@@ -46,6 +46,21 @@
     <section id="pageContent"></section>
     <footer class="app-footer">CoproManager <span>•</span> Application locale — vos données restent sur cet appareil.</footer>
   </main>
+</div>
+
+<!-- Barre de navigation du téléphone (visible uniquement sur petit écran) -->
+<nav class="bottom-nav" id="bottomNav" aria-label="Navigation principale">
+  <a href="#" data-page="dashboard"><i class="fa-solid fa-chart-pie"></i><span>Accueil</span></a>
+  <a href="#" data-page="owners"><i class="fa-solid fa-users"></i><span>Copros</span></a>
+  <a href="#" data-page="contributions"><i class="fa-solid fa-wallet"></i><span>Cotisations</span></a>
+  <a href="#" data-page="expenses"><i class="fa-solid fa-receipt"></i><span>Dépenses</span></a>
+  <a href="#" id="moreBtn" aria-haspopup="true"><i class="fa-solid fa-ellipsis"></i><span>Plus</span></a>
+</nav>
+<div class="more-backdrop" id="moreBackdrop"></div>
+<div class="more-sheet" id="moreSheet">
+  <a href="#" data-page="fibre"><i class="fa-solid fa-wifi"></i> Fibre Wi-Fi</a>
+  <a href="#" data-page="reports"><i class="fa-solid fa-chart-line"></i> Rapports</a>
+  <a href="#" data-page="settings"><i class="fa-solid fa-gear"></i> Paramètres</a>
 </div>
 
 <!-- Bouton flottant de synchronisation GitHub -->

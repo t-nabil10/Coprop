@@ -1,4 +1,4 @@
-const CACHE='copromanager-v6';
+const CACHE='copromanager-v7';
 const SHELL=['./','./index.html','./styles.css','./app.js','./manifest.webmanifest','./icons/icon-192.png','./icons/icon-512.png','./icons/apple-touch-icon.png'];
 
 /* Installation tolérante : un fichier manquant (ex. une icône) n'empêche plus la mise à jour du service worker */
