@@ -132,26 +132,44 @@ async function ghPushAuto(){
   try{
     const filePath = ghDir() + '/' + GH_AUTO_FILE;
     let sha = null;
+
+    // 1. Forcer la récupération du SHA du fichier distant (s'il n'existe pas, une erreur 404 sera levée)
     try{
       const existing = await ghApi(filePath + '?ref=' + encodeURIComponent(ghBranch()));
-      if(existing && existing.sha) sha = existing.sha;
-    }catch(e){ if(e.status !== 404) throw e; }
+      // Extraire directement le sha, sans jugement supplémentaire
+      if (existing && existing.sha) {
+        sha = existing.sha;
+      }
+    } catch(e){
+      if(e.status !== 404) throw e;
+      // 404 signifie que le fichier n'existe pas encore, sha reste null, création normale
+    }
+
     const content = ghEncode(JSON.stringify(db, null, 2));
+
+    // 2. Construire le corps de la requête PUT
+    const body = {
+      message: 'Auto-save CoproManager ' + new Date().toISOString(),
+      content,
+      branch: ghBranch()
+    };
+
+    // 3. Point clé : si le fichier existe déjà (sha non vide), le sha DOIT être transmis
+    if (sha) {
+      body.sha = sha;
+    }
+
     await ghApi(filePath, {
-      method:'PUT',
-      headers:{'Content-Type':'application/json'},
-      body: JSON.stringify({
-        message:'Auto-save CoproManager ' + new Date().toISOString(),
-        content,
-        branch: ghBranch(),
-        ...(sha ? {sha} : {})
-      })
+      method: 'PUT',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify(body)
     });
+
     syncPaint('ok', 'Sauvegardé à ' + new Date().toLocaleTimeString('fr-FR'));
-  }catch(e){
+  } catch(e){
     console.warn('Auto-save GitHub échoué :', e.message);
     syncPaint('err', e.message);
-  }finally{
+  } finally {
     syncBusy = false;
   }
 }
