@@ -133,28 +133,26 @@ async function ghPushAuto(){
     const filePath = ghDir() + '/' + GH_AUTO_FILE;
     let sha = null;
 
-    // 1. Forcer la récupération du SHA du fichier distant (s'il n'existe pas, une erreur 404 sera levée)
+    // 1. Récupérer d'abord le SHA actuel (si le fichier n'existe pas, une erreur 404 sera levée)
     try{
       const existing = await ghApi(filePath + '?ref=' + encodeURIComponent(ghBranch()));
-      // Extraire directement le sha, sans jugement supplémentaire
       if (existing && existing.sha) {
         sha = existing.sha;
       }
     } catch(e){
-      if(e.status !== 404) throw e;
-      // 404 signifie que le fichier n'existe pas encore, sha reste null, création normale
+      if(e.status !== 404) throw e;  // 404 = le fichier n'existe pas encore, sha reste null
     }
 
     const content = ghEncode(JSON.stringify(db, null, 2));
 
-    // 2. Construire le corps de la requête PUT
+    // 2. Construire le corps de la requête
     const body = {
       message: 'Auto-save CoproManager ' + new Date().toISOString(),
       content,
       branch: ghBranch()
     };
 
-    // 3. Point clé : si le fichier existe déjà (sha non vide), le sha DOIT être transmis
+    // 3. Point clé : ajouter sha uniquement lors de la mise à jour
     if (sha) {
       body.sha = sha;
     }
