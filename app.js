@@ -64,8 +64,12 @@ function ghDecode(s){ return decodeURIComponent(escape(atob(String(s||'').replac
 async function ghApi(path, opts){
   const c = ghCfg();
   if(!c.token || !c.repo || !c.owner) throw new Error('Configuration GitHub incomplète.');
-  const url = `https://api.github.com/repos/${encodeURIComponent(c.owner)}/${encodeURIComponent(c.repo)}/contents/${path.split('/').map(encodeURIComponent).join('/')}`;
+  const qi = path.indexOf('?');
+  const purePath = qi >= 0 ? path.slice(0, qi) : path;
+  const query = qi >= 0 ? path.slice(qi) : '';
+  const url = `https://api.github.com/repos/${encodeURIComponent(c.owner)}/${encodeURIComponent(c.repo)}/contents/${purePath.split('/').map(encodeURIComponent).join('/')}${query}`;
   const res = await fetch(url, {
+    cache: 'no-store',
     method: (opts && opts.method) || 'GET',
     headers: {
       'Accept':'application/vnd.github+json',
@@ -131,43 +135,35 @@ async function ghPushAuto(){
   syncPaint('run', 'Sauvegarde automatique…');
   try{
     const filePath = ghDir() + '/' + GH_AUTO_FILE;
-    let sha = null;
-
-    // 1. Récupérer d'abord le SHA actuel (si le fichier n'existe pas, une erreur 404 sera levée)
-    try{
-      const existing = await ghApi(filePath + '?ref=' + encodeURIComponent(ghBranch()));
-      if (existing && existing.sha) {
-        sha = existing.sha;
-      }
-    } catch(e){
-      if(e.status !== 404) throw e;  // 404 = le fichier n'existe pas encore, sha reste null
-    }
-
     const content = ghEncode(JSON.stringify(db, null, 2));
-
-    // 2. Construire le corps de la requête
-    const body = {
-      message: 'Auto-save CoproManager ' + new Date().toISOString(),
-      content,
-      branch: ghBranch()
+    const getSha = async () => {
+      try{
+        const existing = await ghApi(filePath + '?ref=' + encodeURIComponent(ghBranch()));
+        return (existing && existing.sha) || null;
+      }catch(e){ if(e.status !== 404) throw e; return null; }
     };
-
-    // 3. Point clé : ajouter sha uniquement lors de la mise à jour
-    if (sha) {
-      body.sha = sha;
-    }
-
-    await ghApi(filePath, {
-      method: 'PUT',
-      headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify(body)
+    const put = async (sha) => ghApi(filePath, {
+      method:'PUT',
+      headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({
+        message:'Auto-save CoproManager ' + new Date().toISOString(),
+        content,
+        branch: ghBranch(),
+        ...(sha ? {sha} : {})
+      })
     });
-
+    try{
+      await put(await getSha());
+    }catch(e){
+      // sha périmé ou manquant (409/422) : on récupère le sha à jour et on réessaie une fois
+      if(e.status === 409 || e.status === 422){ await put(await getSha()); }
+      else throw e;
+    }
     syncPaint('ok', 'Sauvegardé à ' + new Date().toLocaleTimeString('fr-FR'));
-  } catch(e){
+  }catch(e){
     console.warn('Auto-save GitHub échoué :', e.message);
     syncPaint('err', e.message);
-  } finally {
+  }finally{
     syncBusy = false;
   }
 }
