@@ -38,11 +38,19 @@ let db = {};
 let currentPage='dashboard', contributionFilter='all', importRows=[], importHeaders=[], charts=[];
 let autoClsTimer = null;
 
-/* ================= AUTO-SYNC GITHUB ================= */
+/* ================= AUTO-SYNC GITHUB (v2) =================
+   - 1 seul fichier distant : <dossier>/auto-copromanager.json
+   - le "sha" est toujours fourni quand le fichier existe (mémorisé, sinon relu ; 409/422 => nouvel essai)
+   - file d'attente : jamais deux envois en parallèle, aucune modification perdue
+   - rien n'est envoyé si les données n'ont pas changé depuis le dernier envoi
+*/
 const GH_CFG_KEY = 'coproGithub';
+const GH_STATE_KEY = 'coproGithubState';
 const GH_AUTO_FILE = 'auto-copromanager.json';
 let syncTimer = null;
 let syncBusy = false;
+let syncDirty = false;
+let syncHold = false;
 let syncLastState = 'idle';
 let syncLastMsg = '';
 
@@ -57,39 +65,96 @@ function ghCfgSet(partial){
 function ghReady(){ const c = ghCfg(); return !!(c.token && c.repo && c.owner); }
 function ghBranch(){ return ghCfg().branch || 'main'; }
 function ghDir(){ return String(ghCfg().dir || 'backups').replace(/^\/+|\/+$/g,''); }
+function ghRemotePath(){ return ghDir() + '/' + GH_AUTO_FILE; }
 
 function ghEncode(s){ return btoa(unescape(encodeURIComponent(s))); }
 function ghDecode(s){ return decodeURIComponent(escape(atob(String(s||'').replace(/\s/g,'')))); }
 
-async function ghApi(path, opts){
+/* État local de la dernière synchro réussie (hash des données + sha distant) */
+function ghTarget(){ const c = ghCfg(); return [c.owner, c.repo, ghBranch(), ghDir()].join('|'); }
+function ghState(){
+  try { const s = JSON.parse(localStorage.getItem(GH_STATE_KEY) || '{}'); return s.target === ghTarget() ? s : {}; } catch(e){ return {}; }
+}
+function ghStateSet(p){
+  localStorage.setItem(GH_STATE_KEY, JSON.stringify(Object.assign({}, ghState(), p, {target: ghTarget()})));
+}
+function ghHash(str){ let h = 5381; for(let i = 0; i < str.length; i++){ h = ((h << 5) + h + str.charCodeAt(i)) | 0; } return h + ':' + str.length; }
+function ghSnapshot(){ return JSON.stringify(db, null, 2); }
+
+function ghFriendly(status, detail){
+  if(status === 401) return 'Token GitHub invalide ou expiré (401).';
+  if(status === 403) return 'Accès refusé (403) : le token doit avoir la permission Contents → Read and write sur ce dépôt.' + (detail ? ' [' + detail + ']' : '');
+  if(status === 404) return 'Introuvable (404) : vérifiez le propriétaire, le nom du dépôt, la branche et les accès du token.';
+  if(status === 409) return 'Conflit GitHub (409) : le fichier a changé entre-temps.';
+  if(status === 422) return 'Requête refusée par GitHub (422)' + (detail ? ' : ' + detail : '.');
+  return 'GitHub ' + status + (detail ? ' : ' + detail : '');
+}
+
+/* Appel GitHub générique (URL complète) */
+async function ghFetch(url, opts){
   const c = ghCfg();
   if(!c.token || !c.repo || !c.owner) throw new Error('Configuration GitHub incomplète.');
-  const qi = path.indexOf('?');
-  const purePath = qi >= 0 ? path.slice(0, qi) : path;
-  const query = qi >= 0 ? path.slice(qi) : '';
-  const url = `https://api.github.com/repos/${encodeURIComponent(c.owner)}/${encodeURIComponent(c.repo)}/contents/${purePath.split('/').map(encodeURIComponent).join('/')}${query}`;
-  const res = await fetch(url, {
-    cache: 'no-store',
-    method: (opts && opts.method) || 'GET',
-    headers: {
-      'Accept':'application/vnd.github+json',
-      'Authorization':`Bearer ${c.token}`,
-      'X-GitHub-Api-Version':'2022-11-28',
-      ...((opts && opts.headers) || {})
-    },
-    body: opts && opts.body
-  });
+  let res;
+  try{
+    res = await fetch(url, {
+      cache: 'no-store',
+      method: (opts && opts.method) || 'GET',
+      headers: Object.assign({
+        'Accept': (opts && opts.raw) ? 'application/vnd.github.raw+json' : 'application/vnd.github+json',
+        'Authorization': 'Bearer ' + c.token,
+        'X-GitHub-Api-Version': '2022-11-28'
+      }, (opts && opts.headers) || {}),
+      body: opts && opts.body
+    });
+  }catch(e){
+    const err = new Error('Pas de connexion à GitHub (réseau). Nouvel essai automatique au retour du réseau.');
+    err.status = 0; err.offline = true;
+    throw err;
+  }
   if(!res.ok){
-    let detail=''; try { detail=(await res.json()).message||''; } catch(e){}
-    const err = new Error(`GitHub ${res.status}${detail?': '+detail:''}`);
-    err.status = res.status;
+    let detail = ''; try { detail = (await res.json()).message || ''; } catch(e){}
+    const err = new Error(ghFriendly(res.status, detail));
+    err.status = res.status; err.detail = detail;
     throw err;
   }
   if(res.status === 204) return null;
-  return res.json();
+  return (opts && opts.raw) ? res.text() : res.json();
 }
 
-function syncPaint(state, msg){
+/* Appel de l'API "contents". `path` peut contenir une query : "dossier/fichier.json?ref=main".
+   IMPORTANT : seule la partie chemin est encodée (l'ancien code encodait aussi "?ref=" => 404 => sha manquant => 422). */
+function ghApi(path, opts){
+  const c = ghCfg();
+  const qi = path.indexOf('?');
+  const purePath = qi >= 0 ? path.slice(0, qi) : path;
+  const query = qi >= 0 ? path.slice(qi) : '';
+  const url = 'https://api.github.com/repos/' + encodeURIComponent(c.owner) + '/' + encodeURIComponent(c.repo)
+    + '/contents/' + purePath.split('/').map(encodeURIComponent).join('/') + query;
+  return ghFetch(url, opts);
+}
+
+/* Lit le fichier d'auto-sync distant (null s'il n'existe pas) */
+async function ghGetRemote(){
+  try{
+    return await ghApi(ghRemotePath() + '?ref=' + encodeURIComponent(ghBranch()) + '&_=' + Date.now());
+  }catch(e){ if(e.status === 404) return null; throw e; }
+}
+
+/* Vérifie dépôt, droits d'écriture et branche */
+async function ghCheck(){
+  const c = ghCfg();
+  const base = 'https://api.github.com/repos/' + encodeURIComponent(c.owner) + '/' + encodeURIComponent(c.repo);
+  const repo = await ghFetch(base);
+  if(repo && repo.permissions && repo.permissions.push === false) throw new Error('Le token n’a pas le droit d’écrire dans ce dépôt (Contents : Read and write).');
+  try{ await ghFetch(base + '/branches/' + encodeURIComponent(ghBranch())); }
+  catch(e){
+    if(e.status === 404) throw new Error('Branche « ' + ghBranch() + ' » introuvable. Dépôt vide ? Créez d’abord un fichier (ex. README) sur GitHub, ou changez le nom de la branche.');
+    throw e;
+  }
+  return repo;
+}
+
+function syncPaint(state, msg, toast){
   syncLastState = state || 'idle';
   syncLastMsg = msg || '';
   const btn = document.getElementById('syn');
@@ -100,7 +165,7 @@ function syncPaint(state, msg){
     else if(state === 'err') btn.classList.add('err');
     else btn.classList.add('off');
     const labels = {ok:'Synchronisé',run:'Synchronisation en cours…',err:'Erreur de synchronisation',idle:'Non configuré'};
-    btn.title = labels[state] || 'Synchronisation GitHub';
+    btn.title = (labels[state] || 'Synchronisation GitHub') + (msg ? ' — ' + msg : '');
   }
   const box = document.getElementById('syncStatusBox');
   if(box){
@@ -108,7 +173,7 @@ function syncPaint(state, msg){
     box.className = 'small mb-2 ' + cls;
     box.textContent = (msg || (state === 'ok' ? 'Synchronisé.' : state === 'err' ? 'Erreur.' : state === 'run' ? 'En cours…' : 'Non configuré.'));
   }
-  try { syncToast(state, msg); } catch(e){}
+  if(toast || state === 'err'){ try { syncToast(state, msg); } catch(e){} }
 }
 
 function syncToast(state, msg){
@@ -118,98 +183,121 @@ function syncToast(state, msg){
   el.className = 'sync-toast show';
   el.textContent = msg;
   host.appendChild(el);
-  setTimeout(()=>{ el.classList.remove('show'); setTimeout(()=>el.remove(), 250); }, 2600);
+  setTimeout(()=>{ el.classList.remove('show'); setTimeout(()=>el.remove(), 250); }, 3200);
 }
 
+/* Appelé par saveDB() à chaque modification : envoi différé de 2 s (regroupe les modifications rapprochées) */
 function syncSoon(){
   if(!ghReady()) return;
   if(!ghCfg().auto) return;
   clearTimeout(syncTimer);
-  syncTimer = setTimeout(() => { ghPushAuto(); }, 2000);
+  syncTimer = setTimeout(() => { syncTimer = null; ghPushAuto(); }, 2000);
 }
 
-async function ghPushAuto(){
-  if(syncBusy) return;
+async function ghPushAuto(force){
   if(!ghReady()) return;
+  if(syncHold && !force) return;
+  if(syncBusy){ syncDirty = true; return; }   // un envoi est en cours : on en refera un juste après
   syncBusy = true;
-  syncPaint('run', 'Sauvegarde automatique…');
+  syncDirty = false;
   try{
-    const filePath = ghDir() + '/' + GH_AUTO_FILE;
-    const content = ghEncode(JSON.stringify(db, null, 2));
-    const getSha = async () => {
-      try{
-        const existing = await ghApi(filePath + '?ref=' + encodeURIComponent(ghBranch()));
-        return (existing && existing.sha) || null;
-      }catch(e){ if(e.status !== 404) throw e; return null; }
-    };
-    const put = async (sha) => ghApi(filePath, {
-      method:'PUT',
-      headers:{'Content-Type':'application/json'},
-      body: JSON.stringify({
-        message:'Auto-save CoproManager ' + new Date().toISOString(),
-        content,
-        branch: ghBranch(),
-        ...(sha ? {sha} : {})
-      })
-    });
-    try{
-      await put(await getSha());
-    }catch(e){
-      // sha périmé ou manquant (409/422) : on récupère le sha à jour et on réessaie une fois
-      if(e.status === 409 || e.status === 422){ await put(await getSha()); }
-      else throw e;
+    const body = ghSnapshot();
+    const hash = ghHash(body);
+    const known = ghState();
+    let sha = known.sha || null;
+    const doneMsg = () => 'Synchronisé à ' + new Date().toLocaleTimeString('fr-FR');
+
+    if(known.hash === hash){
+      if(!force){ syncPaint('ok', doneMsg()); return; }
+      // clic manuel : on vérifie que le fichier distant est bien celui qu'on connaît
+      const r = await ghGetRemote();
+      if(r && r.sha === known.sha){ syncPaint('ok', 'Déjà synchronisé', true); return; }
+      sha = r ? r.sha : null;
     }
-    syncPaint('ok', 'Sauvegardé à ' + new Date().toLocaleTimeString('fr-FR'));
+
+    syncPaint('run', 'Sauvegarde automatique…');
+    const content = ghEncode(body);
+    let saved = null;
+    for(let attempt = 1; ; attempt++){
+      try{
+        if(!sha){ const r = await ghGetRemote(); if(r && r.sha) sha = r.sha; }
+        saved = await ghApi(ghRemotePath(), {
+          method: 'PUT',
+          headers: {'Content-Type':'application/json'},
+          body: JSON.stringify(Object.assign({
+            message: 'Auto-save CoproManager ' + new Date().toISOString(),
+            content: content,
+            branch: ghBranch()
+          }, sha ? {sha: sha} : {}))
+        });
+        break;
+      }catch(e){
+        // sha absent/périmé : on relit le sha actuel puis on renvoie (3 essais max)
+        if((e.status === 409 || e.status === 422) && attempt < 4){
+          sha = null;
+          await new Promise(r => setTimeout(r, 400 * attempt));
+          continue;
+        }
+        throw e;
+      }
+    }
+    ghStateSet({hash: hash, sha: (saved && saved.content && saved.content.sha) || null});
+    syncPaint('ok', doneMsg(), !!force);
   }catch(e){
     console.warn('Auto-save GitHub échoué :', e.message);
     syncPaint('err', e.message);
   }finally{
     syncBusy = false;
+    if(syncDirty){ syncDirty = false; syncSoon(); }
   }
 }
 
 async function ghPull(silent){
-  if(!ghReady()) return false;
+  if(!ghReady()){ if(!silent) showAlert('Configurez d’abord GitHub (token, dépôt, propriétaire).', 'error'); return false; }
   syncPaint('run', 'Récupération…');
   try{
-    const filePath = ghDir() + '/' + GH_AUTO_FILE + '?ref=' + encodeURIComponent(ghBranch());
-    const file = await ghApi(filePath);
-    if(!file || !file.content) throw new Error('Fichier distant introuvable.');
-    const data = JSON.parse(ghDecode(file.content));
-    if(!data || typeof data !== 'object' || !Array.isArray(data.owners)) throw new Error('Fichier distant invalide.');
-    const restored = normalizeBackupData(data);
+    const meta = await ghGetRemote();
+    if(!meta){
+      syncPaint('idle', 'Aucune sauvegarde distante');
+      if(!silent) showAlert('Aucune sauvegarde automatique trouvée sur GitHub.', 'error');
+      return false;
+    }
+    let text;
+    if(meta.content && meta.encoding === 'base64') text = ghDecode(meta.content);
+    else text = await ghApi(ghRemotePath() + '?ref=' + encodeURIComponent(ghBranch()), {raw: true}); // fichier > 1 Mo
+    const restored = normalizeBackupData(JSON.parse(text));
     if(!silent){
-      if(!confirm('Remplacer les données locales par la sauvegarde GitHub ?')){ syncPaint('ok','Annulé'); return false; }
+      if(!confirm('Remplacer les données locales par la sauvegarde GitHub ?')){ syncPaint('ok', 'Annulé'); return false; }
     }
     db = restored;
     normalizeStoredExpenses();
     Object.keys(db).forEach(k => localStorage.setItem(k, JSON.stringify(db[k])));
+    ghStateSet({hash: ghHash(ghSnapshot()), sha: meta.sha});
     if(typeof setPage === 'function') setPage(currentPage);
     if(typeof updateNotificationCount === 'function') updateNotificationCount();
-    syncPaint('ok', 'Données restaurées depuis GitHub.');
+    syncPaint('ok', 'Données restaurées depuis GitHub.', true);
     if(!silent) showAlert('Données restaurées depuis GitHub.');
     return true;
   }catch(e){
-    if(e.status === 404){ syncPaint('idle', 'Aucune sauvegarde distante'); return false; }
     syncPaint('err', e.message);
-    if(!silent) showAlert('Restauration GitHub impossible : '+e.message, 'error');
+    if(!silent) showAlert('Restauration GitHub impossible : ' + e.message, 'error');
     return false;
   }
 }
 
+/* Bouton rond flottant (#syn) : envoie tout de suite si l'auto-sync est actif, sinon ouvre la gestion GitHub */
 function syncDialog(){
-  if(!ghReady()){
-    if(typeof openGithub === 'function') openGithub();
-    else showAlert('Configurez GitHub dans les paramètres.', 'error');
-    return;
-  }
-  const c = ghCfg();
-  if(c.auto){
-    ghPushAuto();
-  }else{
-    if(typeof openGithub === 'function') openGithub();
-  }
+  if(!ghReady()){ openGithub(); return; }
+  if(ghCfg().auto){ clearTimeout(syncTimer); syncTimer = null; ghPushAuto(true); }
+  else openGithub();
 }
+window.syncDialog = syncDialog;   // l'app est dans une IIFE : sans ça, onclick="syncDialog()" du HTML ne trouve pas la fonction
+
+/* Envoi en attente dès que le réseau revient ou que l'onglet passe en arrière-plan */
+window.addEventListener('online', () => { syncSoon(); });
+document.addEventListener('visibilitychange', () => {
+  if(document.visibilityState === 'hidden' && syncTimer){ clearTimeout(syncTimer); syncTimer = null; ghPushAuto(); }
+});
 
 /* ================= FIN AUTO-SYNC ================= */
 
@@ -1023,29 +1111,20 @@ function openGithub(){
  openModal('githubModal');
 }
 function ghSave(){const s=gh();if(!s.owner||!s.repo||!s.token)throw Error('Renseignez le propriétaire, le nom du dépôt et le token.');ghCfgSet(s);return s;}
-async function ghRequest(path,opts={}){
- const s=ghSave();
- const safePath=path.split('?')[0].split('/').map(encodeURIComponent).join('/')+(path.includes('?')?'?'+path.split('?').slice(1).join('?'):'');
- const res=await fetch(`https://api.github.com/repos/${encodeURIComponent(s.owner)}/${encodeURIComponent(s.repo)}/contents/${safePath}`,{
-  ...opts,
-  headers:{'Accept':'application/vnd.github+json','Authorization':`Bearer ${s.token}`,'X-GitHub-Api-Version':'2022-11-28',...(opts.headers||{})}
- });
- if(!res.ok){
-  let detail='';try{detail=(await res.json()).message||'';}catch{}
-  const err=Error(`GitHub ${res.status}${detail?': '+detail:''}`);
-  err.status=res.status;
-  throw err;
- }
- return res.status===204?null:res.json();
-}
-$('ghConfigSave').onclick=()=>{
+async function ghRequest(path,opts={}){ghSave();return ghApi(path,opts);}
+$('ghConfigSave').onclick=async()=>{
+ let s;
+ try{s=ghSave();}catch(e){showAlert(e.message,'error');return;}
  try{
-  ghSave();
-  const s=ghCfg();
-  if(s.auto||s.pull) syncPaint('ok','Configuré — auto-sync activé');
-  else syncPaint('ok','Configuré — auto-sync désactivé');
-  showAlert('Configuration GitHub enregistrée dans ce navigateur.');
- }catch(e){showAlert(e.message,'error');}
+  syncPaint('run','Vérification de la connexion…');
+  await ghCheck();
+  syncPaint('ok',s.auto?'Connexion OK — auto-sync activé':'Connexion OK — auto-sync désactivé');
+  showAlert('Configuration enregistrée et connexion GitHub vérifiée.');
+  if(s.auto)syncSoon();
+ }catch(e){
+  syncPaint('err',e.message);
+  showAlert('Configuration enregistrée, mais : '+e.message,'error');
+ }
 };
 $('ghBackup').onclick=async()=>{
  try{
@@ -1121,15 +1200,25 @@ loadDB();
 setPage('dashboard');
 updateNotificationCount();
 
-/* Pull au démarrage si configuré */
+/* Démarrage de la synchro */
 (function initSync(){
   const c = ghCfg();
-  if(c.owner && c.repo && c.token){
-    syncPaint('idle','Configuré');
-    if(c.pull) setTimeout(()=>{ ghPull(true); }, 1200);
-    else if(c.auto) setTimeout(()=>{ syncPaint('ok','Prêt'); }, 300);
-  }else{
-    syncPaint('idle','Non configuré');
+  if(!(c.owner && c.repo && c.token)){ syncPaint('idle','Non configuré'); return; }
+  syncPaint('idle','Configuré');
+  if(c.pull){
+    const st = ghState();
+    if(st.hash && st.hash !== ghHash(ghSnapshot())){
+      // modifications locales non encore envoyées : on les envoie d'abord au lieu de les écraser par un pull
+      if(c.auto) syncSoon();
+    }else{
+      syncHold = true;   // pas d'envoi tant que le pull de démarrage n'est pas terminé
+      setTimeout(async()=>{
+        try{ await ghPull(true); }
+        finally{ syncHold = false; if(ghCfg().auto) syncSoon(); }
+      }, 800);
+    }
+  }else if(c.auto){
+    syncPaint('ok','Prêt');
   }
 })();
 
